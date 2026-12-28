@@ -6,6 +6,7 @@ settings, not the result of running policies, hooks or application code.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Iterable
 from typing import Any, TypedDict
 
@@ -69,6 +70,22 @@ def audit_app(app: Flask) -> AuditReport:
             findings.append(
                 "Discovery needs an explicit include list or expose_all=True."
             )
+
+    if mcp is not None:
+        for name, hook in (
+            ("authorize", mcp._authorize),
+            ("rate_limiter", mcp._rate_limiter),
+            ("confirm_mutations", mcp._confirm_mutations),
+        ):
+            if hook is not None and (
+                not callable(hook)
+                or inspect.iscoroutinefunction(hook)
+                or inspect.isasyncgenfunction(hook)
+                or inspect.isgeneratorfunction(hook)
+            ):
+                findings.append(
+                    f"{name} must be a synchronous callable returning bool."
+                )
 
     routes: list[RouteAudit] = []
     for rule in app.url_map.iter_rules():

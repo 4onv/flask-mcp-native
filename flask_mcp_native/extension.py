@@ -730,6 +730,25 @@ class BranchDiff:
         }
 
 
+def _hook_approved(
+    hook: Callable[[dict[str, Any]], bool], ctx: dict[str, Any], span: _Span, name: str
+) -> bool:
+    """Only an explicit True from a synchronous hook approves a route call."""
+    try:
+        decision = hook(ctx)
+        if inspect.iscoroutine(decision):
+            decision.close()
+        if decision is True:
+            return True
+        if decision is not False:
+            span.set_attribute(f"flask-mcp.{name}.invalid_result", True)
+    except Exception:
+        # Hook errors can include private application or request data.
+        span.set_attribute(f"flask-mcp.{name}.error", True)
+    span.set_attribute(f"flask-mcp.{name}.blocked", True)
+    return False
+
+
 def _coerce_hook(value: Any, default_cls: type) -> Any:
     """Accept None (-> default instance), a class (-> instantiated) or an instance."""
     if value is None:
@@ -847,7 +866,9 @@ class FlaskMCP:
         otherwise discover() raises to prevent accidental exposure.
 
         Optional safeguards:
-        - authorize(ctx) -> bool: deny tool calls when False/exception.
+        Route hooks are synchronous. Only True approves a call. Exceptions
+        and other return values deny it without exposing exception details.
+        - authorize(ctx) -> bool: check permission to call the route.
         - rate_limit_per_minute: simple per-process limit.
         - rate_limit_scope: "global" (default) or "tool" (per-tool limit).
         - rate_limiter(ctx) -> bool: custom limiter (use for Redis/shared infra). False = block.
@@ -1493,13 +1514,7 @@ class FlaskMCP:
 
                 # Rate limit (simple per-process per-minute window, or custom limiter).
                 if self._rate_limiter is not None:
-                    try:
-                        allowed_rl = bool(self._rate_limiter(ctx))
-                    except Exception as e:
-                        otel_span.set_attribute("flask-mcp.rate_limiter.error", str(e))
-                        return finish({"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}, status_code=429, error=True)
-                    if not allowed_rl:
-                        otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
+                    if not _hook_approved(self._rate_limiter, ctx, otel_span, "rate_limiter"):
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
                 elif self._rate_limit_per_minute is not None:
                     limit = max(1, int(self._rate_limit_per_minute))
@@ -1524,25 +1539,13 @@ class FlaskMCP:
 
                 # Authorization hook.
                 if self._authorize is not None:
-                    try:
-                        allowed = bool(self._authorize(ctx))
-                    except Exception as e:
-                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
-                        return finish({"error": True, "status_code": 403, "body": f"Authorization error: {e}"}, status_code=403, error=True)
-                    if not allowed:
-                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
+                    if not _hook_approved(self._authorize, ctx, otel_span, "authorize"):
                         return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
 
                 # Confirmation gate for mutating methods.
                 if m in ("POST", "PUT", "PATCH", "DELETE"):
                     if self._confirm_mutations is not None:
-                        try:
-                            ok = bool(self._confirm_mutations(ctx))
-                        except Exception as e:
-                            otel_span.set_attribute("flask-mcp.confirm_mutations.error", str(e))
-                            return finish({"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}, status_code=400, error=True)
-                        if not ok:
-                            otel_span.set_attribute("flask-mcp.confirm_mutations.blocked", True)
+                        if not _hook_approved(self._confirm_mutations, ctx, otel_span, "confirm_mutations"):
                             return finish({"error": True, "status_code": 400, "body": "Mutation not confirmed"}, status_code=400, error=True)
                     elif self._require_mutation_confirmation:
                         otel_span.set_attribute("flask-mcp.mutation_confirmation.required", True)
