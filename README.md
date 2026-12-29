@@ -183,3 +183,75 @@ flowchart TD
     N --> O["9. Token & Byte Budgeting (max_response_tokens / max_response_bytes)"]
     O --> P["10. Branch Diff (if branch) + Telemetry Span + Audit Log"]
     P --> Q["MCP Tool Result returned to Client"]
+```
+
+---
+
+## 🪙 Token-Aware Output Budgeting & Truncation Semantics
+
+Opt in with `max_response_tokens` or `token_budget_per_tool`. When a token budget is set and no custom `token_counter` is supplied, `flask-mcp-native` uses real `tiktoken` counting (`cl100k_base` by default); install the optional extra with `pip install "flask-mcp-native[tokens]"`.
+
+```python
+from flask import Flask
+from flask_mcp_native import FlaskMCP
+
+app = Flask(__name__)
+
+mcp = FlaskMCP(
+    app,
+    include=["*"],
+    max_response_tokens=2048,                 # global budget, counted with tiktoken
+    token_budget_per_tool={"search": 512},    # per-tool override
+    token_encoding="cl100k_base",             # or "o200k_base" / model via get_token_counter
+    token_truncation=True,                    # truncate-to-fit instead of HTTP 413
+)
+```
+
+### Reject vs. truncate
+
+- **Default (`token_truncation=False`)**: an over-budget response is rejected with `{"error": True, "status_code": 413, "body": "Token budget exceeded", "tokens": ..., "budget": ..., "source": ...}`.
+- **With `token_truncation=True`**: the response is reduced structurally — shrink arrays, drop non-essential fields, then shorten long string values by tokens — and re-serialized/re-counted until it fits. The result keeps `truncated: True`, `tokens`, and `budget`, and is always valid JSON. Never token-slices the serialized JSON string.
+- `max_response_bytes` (default 256,000) is a separate byte cap applied after data policy and before JSON parsing.
+
+### Pluggable counter
+
+`token_counter` remains injectable as `Callable[[str], int]`, so existing custom counters keep working. `get_token_counter(encoding=..., model=...)` returns a cached `tiktoken` counter and raises a clear `RuntimeError` when `tiktoken` is not installed.
+
+---
+
+## ⚙️ Declarative Policy Engine
+
+Data-level policies transform tool responses before byte capping and token counting, so secrets cannot leak through truncation or consume the budget. Opt in via `data_policy`, `data_policy_per_tool`, or inline entries in `policies=[...]`; call-control entries (`deny`/`allow`) keep working unchanged alongside them.
+
+```python
+from flask import Flask
+from flask_mcp_native import DataPolicy, FlaskMCP
+
+app = Flask(__name__)
+
+mcp = FlaskMCP(
+    app,
+    include=["*"],
+    data_policy=DataPolicy(
+        redact={"password": "[REDACTED]", "users.*.token": "***"},
+        redact_patterns=[r"\d{3}-\d{4}"],
+        deny_fields=["internal_debug"],
+        allow_fields=["users.*.id", "users.*.name"],
+        array_limits={"users": 25, "*": 100},
+    ),
+    data_policy_per_tool={"admin.export": {"redact": {"email": "[REDACTED]"}}},
+)
+```
+
+### Order of operations
+
+1. **Redact** — key names (case-insensitive), dot-paths with `*` wildcards, and regex patterns over string values. Redaction wins before anything else.
+2. **Field restrictions** — `deny_fields` removes matching paths; `allow_fields` keeps only matching paths (or their ancestors).
+3. **Array limits** — `array_limits` caps lists per path (or `"*"` as the default cap), recording omitted item counts.
+
+Input is deep-copied and never mutated. When a policy changes the payload, a `policy` report with `redactions`, `dropped_fields`, `truncated_arrays`, and `omitted_items` is attached so agents see what was removed instead of silently misreading a partial result. Policies apply to both route-derived tools and results returned through `mcp.call()`.
+
+### Non-goals
+
+- Policies operate on **responses**, not requests; use `authorize(ctx)` / `confirm_mutations(ctx)` for call gating.
+- `redact` is deterministic and explicit — configure the keys/patterns you consider sensitive; there is no implicit PII classifier.

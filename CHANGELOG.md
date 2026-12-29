@@ -10,6 +10,9 @@ All notable changes to this project are documented in this file.
 - Multi-ecosystem schema providers: `PydanticSchemaProvider`, `MarshmallowSchemaProvider`, `SmorestSchemaProvider`, `RestxSchemaProvider`, `DocstringSchemaProvider`, and `TypeHintSchemaProvider`.
 - Composite tools, tool contracts, policy engine, per-tool token budgets, structured audit log, mock mode with fixtures, replay, snapshots, and OpenAPI 3 export.
 - Brand assets: `logo.svg` and `docs/banner.svg`.
+- Data-level Policy Engine (`DataPolicy`, `apply_data_policy`, `compile_data_policies`): key/path/regex redaction, `allow_fields`/`deny_fields` with `*` wildcards, per-path and default array limits, applied on a deep copy before byte capping and token counting; configurable via `data_policy`, `data_policy_per_tool`, or inline entries in `policies=[...]`.
+- Real `tiktoken` token counting (`get_token_counter`, optional extra `[tokens]`, `token_encoding="cl100k_base"`) and opt-in structural truncation (`token_truncation=True`, `truncate_to_token_budget`) that shrinks arrays, drops fields, then shortens strings by tokens, always returning valid JSON with `truncated`, `tokens`, and `budget`; default over-budget behavior remains HTTP 413.
+- Data policies and token budgets now also apply to results from `mcp.call()` on manual `@mcp.tool` and `compose()` tools.
 
 ### Fixed
 - Removed UTF-8 BOM from the core extension module.
@@ -19,7 +22,7 @@ All notable changes to this project are documented in this file.
 - Corrected Marshmallow and Python type-hint schema types.
 
 ### Tests
-- 58 tests passing locally.
+- 95 tests passing locally (`tests/test_policy.py` added for redaction, field restrictions, array limits, tiktoken counting, structural truncation, and `call()` coverage).
 
 ## 0.2.5 - 2026-12-21
 

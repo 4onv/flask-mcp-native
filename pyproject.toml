@@ -24,8 +24,9 @@ classifiers = [
 dependencies = ["flask>=3.0", "mcp>=1.22,<3.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "asgiref>=3.0", "build>=1.2", "twine>=5.0", "ruff>=0.8.0"]
+dev = ["pytest>=8.0", "asgiref>=3.0", "build>=1.2", "twine>=5.0", "ruff>=0.8.0", "tiktoken>=0.7"]
 async = ["asgiref>=3.0"]
+tokens = ["tiktoken>=0.7"]
 
 [project.urls]
 Homepage = "https://github.com/nazil561/flask-mcp-native"

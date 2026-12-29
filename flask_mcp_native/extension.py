@@ -11,12 +11,16 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
 from flask import Flask
+
+from .budget import get_token_counter, truncate_to_token_budget
+from .policies import DataPolicy, apply_data_policy, compile_data_policies
 
 try:
     from blinker import Namespace
@@ -876,7 +880,11 @@ class FlaskMCP:
         max_response_tokens: int | None = None,
         token_counter: Callable[[str], int] | None = None,
         token_budget_per_tool: dict[str, int] | None = None,
+        token_encoding: str = "cl100k_base",
+        token_truncation: bool = False,
         policies: list[dict[str, Any]] | None = None,
+        data_policy: DataPolicy | dict[str, Any] | None = None,
+        data_policy_per_tool: dict[str, DataPolicy | dict[str, Any]] | None = None,
         audit_log: bool | Callable[[dict[str, Any]], None] = False,
         mode: str = "live",
         fixtures: dict[str, Any] | None = None,
@@ -948,9 +956,27 @@ class FlaskMCP:
         self._hot_reload_lock = threading.Lock()
         self._url_map_sig: tuple | None = None
         self._max_response_tokens = max_response_tokens
-        self._token_counter = token_counter or (lambda text: max(1, len(text) // 4))
+        self._token_encoding = token_encoding or "cl100k_base"
+        self._token_truncation = bool(token_truncation)
         self._token_budget_per_tool = dict(token_budget_per_tool or {})
+        if token_counter is not None:
+            self._token_counter = token_counter
+        elif max_response_tokens is not None or self._token_budget_per_tool:
+            try:
+                self._token_counter = get_token_counter(encoding=self._token_encoding)
+            except RuntimeError as e:
+                warnings.warn(
+                    f"{e}; falling back to character-based token heuristic",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._token_counter = lambda text: max(1, len(text) // 4)
+        else:
+            self._token_counter = lambda text: max(1, len(text) // 4)
         self._policies = list(policies or [])
+        self._data_policies = compile_data_policies(self._policies)
+        self._data_policy = data_policy
+        self._data_policy_per_tool = dict(data_policy_per_tool or {})
         self._audit_log = audit_log
         self._mode = (mode or "live").lower()
         if self._mode not in {"live", "mock"}:
@@ -1066,12 +1092,79 @@ class FlaskMCP:
             except Exception:
                 pass
 
+    def _apply_data_policies(self, data: Any, tool_name: str) -> tuple[Any, dict[str, int]]:
+        combined = {
+            "redactions": 0,
+            "dropped_fields": 0,
+            "truncated_arrays": 0,
+            "omitted_items": 0,
+        }
+        candidates: list[Any] = list(self._data_policies)
+        if self._data_policy is not None:
+            candidates.append(self._data_policy)
+        per_tool = self._data_policy_per_tool.get(tool_name)
+        if per_tool is not None:
+            candidates.append(per_tool)
+        if not candidates:
+            return data, combined
+        current = data
+        for policy in candidates:
+            current, report = apply_data_policy(current, policy)
+            for key in combined:
+                combined[key] += int(report.get(key, 0))
+        return current, combined
+
+    def _apply_response_guards(
+        self, out: Any, tool_name: str, *, error: bool = False, source: str = "live",
+        apply_data: bool = True,
+    ) -> tuple[Any, int, bool]:
+        if apply_data and not error:
+            out, report = self._apply_data_policies(out, tool_name)
+            if any(report.values()) and isinstance(out, dict):
+                out = dict(out)
+                out["policy"] = report
+        serialized = out if isinstance(out, str) else _json.dumps(out, ensure_ascii=False, default=str)
+        tokens = int(self._token_counter(serialized))
+        limit = self._token_budget_per_tool.get(tool_name, self._max_response_tokens)
+        if limit is None or tokens <= int(limit):
+            return out, tokens, False
+        if self._token_truncation:
+            payload = dict(out) if isinstance(out, dict) else {"body": out}
+            payload["truncated"] = True
+            payload["budget"] = int(limit)
+            safe, report = truncate_to_token_budget(payload, int(limit), self._token_counter)
+            if isinstance(safe, dict):
+                safe.setdefault("truncated", True)
+                safe.setdefault("budget", int(limit))
+                safe.setdefault("tokens", int(report.get("final_tokens", tokens)))
+            serialized = safe if isinstance(safe, str) else _json.dumps(safe, ensure_ascii=False, default=str)
+            if int(self._token_counter(serialized)) > int(limit):
+                safe, report = truncate_to_token_budget(payload, int(limit), self._token_counter)
+                if isinstance(safe, dict):
+                    safe.setdefault("truncated", True)
+                    safe.setdefault("budget", int(limit))
+                    safe.setdefault("tokens", int(report.get("final_tokens", 0)))
+                serialized = safe if isinstance(safe, str) else _json.dumps(safe, ensure_ascii=False, default=str)
+            return safe, int(self._token_counter(serialized)), False
+        out = {
+            "error": True,
+            "status_code": 413,
+            "body": "Token budget exceeded",
+            "tokens": tokens,
+            "budget": int(limit),
+            "source": source,
+        }
+        serialized = _json.dumps(out, ensure_ascii=False, default=str)
+        return out, int(self._token_counter(serialized)), True
+
     def _evaluate_policies(self, ctx: dict[str, Any]) -> dict[str, Any] | None:
         """Return an error dict when a policy denies the call, else None."""
         tool = str(ctx.get("tool", ""))
         method = str(ctx.get("method", ""))
         for index, policy in enumerate(self._policies):
             if not isinstance(policy, dict):
+                continue
+            if not any(k in policy for k in ("tool", "tool_name", "method", "when", "action", "deny", "allow")):
                 continue
             name_pattern = policy.get("tool", policy.get("tool_name"))
             if name_pattern is not None and not fnmatch.fnmatch(tool, str(name_pattern)):
@@ -1503,21 +1596,12 @@ class FlaskMCP:
                     "headers": headers,
                 }
 
-                def finish(out: Any, *, status_code: int | None = None, error: bool = False, source: str = "live") -> Any:
-                    serialized = out if isinstance(out, str) else _json.dumps(out, ensure_ascii=False, default=str)
-                    tokens = int(self._token_counter(serialized))
-                    limit = self._token_budget_per_tool.get(tool_name_for_ctx, self._max_response_tokens)
-                    if limit is not None and tokens > int(limit):
-                        out = {
-                            "error": True,
-                            "status_code": 413,
-                            "body": "Token budget exceeded",
-                            "tokens": tokens,
-                            "budget": int(limit),
-                            "source": source,
-                        }
-                        serialized = _json.dumps(out, ensure_ascii=False, default=str)
-                        tokens = int(self._token_counter(serialized))
+                def finish(out: Any, *, status_code: int | None = None, error: bool = False, source: str = "live",
+                           policy_applied: bool = False) -> Any:
+                    out, tokens, budget_rejected = self._apply_response_guards(
+                        out, tool_name_for_ctx, error=error, source=source, apply_data=not policy_applied
+                    )
+                    if budget_rejected:
                         status_code = 413
                         error = True
                     if status_code is None:
@@ -1713,6 +1797,24 @@ class FlaskMCP:
                 # Record response status on span
                 otel_span.set_attribute("flask-mcp.status_code", status_code)
 
+                # Apply data-level policies before byte capping so a secret
+                # straddling the cap cannot survive as a partial fragment.
+                if self._data_policies or self._data_policy or tool_name_for_ctx in self._data_policy_per_tool:
+                    is_json_early = mimetype == "application/json" or content_type.startswith("application/json")
+                    try:
+                        text_early = raw.decode("utf-8", errors="replace")
+                        early = _json.loads(text_early) if is_json_early else text_early
+                        transformed, policy_report = self._apply_data_policies(early, tool_name_for_ctx)
+                        if any(policy_report.values()) and isinstance(transformed, dict):
+                            transformed = dict(transformed)
+                            transformed["policy"] = policy_report
+                        if is_json_early:
+                            raw = _json.dumps(_json_safe(transformed), ensure_ascii=False).encode("utf-8")
+                        elif isinstance(transformed, str):
+                            raw = transformed.encode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+
                 # Cap response size to protect agent context/memory.
                 truncated = False
                 if len(raw) > self._max_response_bytes:
@@ -1741,7 +1843,7 @@ class FlaskMCP:
                     }
                     if truncated:
                         out["truncated"] = True
-                    return finish(out, status_code=status_code, error=True)
+                    return finish(out, status_code=status_code, error=True, policy_applied=True)
 
                 # For successful responses, return parsed body directly (back-compat).
                 # If non-200 2xx or truncated, return structured so info is not lost.
@@ -1749,8 +1851,8 @@ class FlaskMCP:
                     out = {"status_code": status_code, "body": _json_safe(parsed)}
                     if truncated:
                         out["truncated"] = True
-                    return finish(out, status_code=status_code)
-                return finish(_json_safe(parsed), status_code=200)
+                    return finish(out, status_code=status_code, policy_applied=True)
+                return finish(_json_safe(parsed), status_code=200, policy_applied=True)
 
             return run
 
@@ -2084,7 +2186,8 @@ class FlaskMCP:
             raise ValueError(
                 f"Tool {tool_name!r} is not branchable; only route-derived tools run on branches"
             )
-        return _await_sync(fn(**kwargs))
+        out, _, _ = self._apply_response_guards(_await_sync(fn(**kwargs)), resolved)
+        return out
 
     def record_side_effect(self, event: dict[str, Any]) -> None:
         """Explicitly record an external side effect on the active interceptor.
