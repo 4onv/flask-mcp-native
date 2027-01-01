@@ -21,7 +21,10 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
-dependencies = ["flask>=3.0", "mcp>=1.22,<3.0"]
+dependencies = ["flask>=3.0", "mcp>=1.22,<3.0", "click>=8.1"]
+
+[project.entry-points."flask.commands"]
+mcp-audit = "flask_mcp_native.cli:mcp_audit"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "asgiref>=3.0", "build>=1.2", "twine>=5.0", "ruff>=0.8.0", "tiktoken>=0.7"]
