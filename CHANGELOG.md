@@ -4,7 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+## 0.2.6 - 2026-12-31
+
 ### Added
+- Pre-flight route auditing (`audit_routes`, `Finding`) and `flask mcp-audit` CLI command (entry point) for scanning routes before MCP exposure (#5).
 - Blueprint-native namespacing, glob include/exclude, MethodView grouping, custom URL converter support, WSGI middleware awareness, and route-map hot reload with a Blinker `flask-mcp-routes-changed` signal.
 - Agent context propagation from selected headers into `flask.g`.
 - Multi-ecosystem schema providers: `PydanticSchemaProvider`, `MarshmallowSchemaProvider`, `SmorestSchemaProvider`, `RestxSchemaProvider`, `DocstringSchemaProvider`, and `TypeHintSchemaProvider`.
@@ -15,6 +18,7 @@ All notable changes to this project are documented in this file.
 - Data policies and token budgets now also apply to results from `mcp.call()` on manual `@mcp.tool` and `compose()` tools.
 
 ### Fixed
+- Hardened FlaskMCP security hooks and route handling around pre-flight auditing (#5).
 - Removed UTF-8 BOM from the core extension module.
 - Replaced the broken OpenTelemetry stub with no-op-safe span handling.
 - Fixed undefined-name collision in namespaced tool naming.
@@ -22,7 +26,7 @@ All notable changes to this project are documented in this file.
 - Corrected Marshmallow and Python type-hint schema types.
 
 ### Tests
-- 95 tests passing locally (`tests/test_policy.py` added for redaction, field restrictions, array limits, tiktoken counting, structural truncation, and `call()` coverage).
+- 95+ tests passing locally (includes audit/CLI/route-hook/policy coverage).
 
 ## 0.2.5 - 2026-12-21
 

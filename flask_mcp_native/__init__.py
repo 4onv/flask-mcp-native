@@ -13,7 +13,7 @@ from .extension import (
 )
 from .policies import DataPolicy, apply_data_policy, compile_data_policies
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 __all__ = [
     "DataPolicy",
     "apply_data_policy",
