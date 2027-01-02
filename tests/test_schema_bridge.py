@@ -30,14 +30,14 @@ class Receipt(TypedDict):
 def _manifest(mcp):
     (tool,) = mcp.list_tools()
     (wire,) = asyncio.run(mcp.mcp.list_tools())
-    assert wire.inputSchema == tool["input_schema"]
+    assert wire.model_dump(by_alias=True)["inputSchema"] == tool["input_schema"]
     Draft202012Validator.check_schema(tool["input_schema"])
     json.dumps(tool, allow_nan=False)
     return tool
 
 
 def _invoke(mcp, name, **args):
-    return asyncio.run(mcp._tool_manager._tools[name].run(args))
+    return asyncio.run(mcp._tool_manager._tools[name].run(args, context=None))
 
 
 @pytest.mark.parametrize("provider", ["auto", "pydantic"])

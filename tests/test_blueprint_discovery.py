@@ -135,7 +135,8 @@ def test_route_parameters_match_flask_dispatch():
             "detail", {"code": 7, "price": 1.5, "uid": uid, "kind": "b", "slug": "a/b"}
         )
     )
-    assert "007/1.5" in remote[0].text
+    content = getattr(remote, "content", remote)
+    assert "007/1.5" in content[0].text
     with pytest.raises(ValueError, match="Invalid route parameters"):
         mcp.call("detail", code=0, price=1.5, uid=uid, kind="b", slug="a")
     with pytest.raises(ValueError, match="Invalid route parameters"):
